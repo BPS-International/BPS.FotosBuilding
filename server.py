@@ -81,7 +81,7 @@ def _write_json(path: Path, payload: Any) -> None:
 
 
 def _sync_active_bundle_data(name: str) -> None:
-    bundle = _active_bundle_dir()
+    bundle = _plan_data_bundle_dir()
     if bundle is None:
         return
     src = DATA / name
@@ -148,13 +148,57 @@ def _bundled_dir(project_id: str) -> Path | None:
     return folder if photos.is_file() else None
 
 
-def _active_bundle_dir() -> Path | None:
+def _job_id_from_photos_root(photos_root: Path | str | None) -> str | None:
+    import re
+
+    text = str(photos_root or "").replace("/", "\\")
+    match = re.search(r"\\(\d{2,4}_[^\\]+)\\", "\\" + text.strip("\\") + "\\")
+    if match:
+        return match.group(1)
+    name = Path(text).name
+    if re.match(r"\d{2,4}_", name):
+        return name
+    return None
+
+
+def _matching_bundle_dir(photos_root: Path | None = None) -> Path | None:
+    root = photos_root if photos_root is not None else _photos_root()
+    job = _job_id_from_photos_root(root)
+    return _bundled_dir(job or "")
+
+
+def _stored_bundle_dir() -> Path | None:
     payload = _read_json(_active_project_file(), {})
     if isinstance(payload, dict):
         folder = _bundled_dir(str(payload.get("id") or ""))
         if folder is not None:
             return folder
     return None
+
+
+def _active_bundle_dir() -> Path | None:
+    """Bundle used as the live photo/media source (Render snapshots)."""
+    if _photos_root() is not None:
+        return None
+    return _stored_bundle_dir()
+
+
+def _plan_data_bundle_dir() -> Path | None:
+    matched = _matching_bundle_dir()
+    if matched is not None:
+        return matched
+    if _photos_root() is not None:
+        return None
+    return _stored_bundle_dir()
+
+
+def _apply_bundle_sidecar(folder: Path) -> None:
+    for name, dest in (("floors.json", FLOORS), ("seeds.json", SEEDS)):
+        src = folder / "data" / name
+        if src.is_file():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(src.read_bytes())
+    _write_json(_active_project_file(), {"id": folder.name, "updatedAt": _now()})
 
 
 def _bundle_photos_file(folder: Path) -> Path:
@@ -174,12 +218,7 @@ def _activate_bundled(item: dict[str, str]) -> dict[str, Any]:
         index = {}
     LOCAL_PHOTOS.parent.mkdir(parents=True, exist_ok=True)
     LOCAL_PHOTOS.write_bytes(photos_file.read_bytes())
-    for name, dest in (("floors.json", FLOORS), ("seeds.json", SEEDS)):
-        src = folder / "data" / name
-        if src.is_file():
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(src.read_bytes())
-    _write_json(_active_project_file(), {"id": item["id"], "updatedAt": _now()})
+    _apply_bundle_sidecar(folder)
     meta = _read_json(META, {})
     if not isinstance(meta, dict):
         meta = {}
@@ -253,7 +292,7 @@ def _resolve_plan_file(floor_id: str, name: str) -> Path | None:
         if floor_safe:
             candidates.append(level / floor_safe / safe)
         candidates.append(level / safe)
-    bundle = _active_bundle_dir()
+    bundle = _plan_data_bundle_dir()
     if bundle is not None:
         plan = bundle / "plan"
         if floor_safe:
@@ -282,6 +321,42 @@ def _iter_pdf_names(folder: Path | None) -> list[str]:
     return names
 
 
+def _plan_write_targets(floor_id: str, safe_name: str) -> list[Path]:
+    """Every place a replaced PDF must land so local view and the server bundle match."""
+    floor_safe = Path(str(floor_id or "")).name
+    if floor_safe in {".", ".."}:
+        floor_safe = ""
+    targets: list[Path] = []
+    photos_root = _photos_root()
+    if photos_root is not None:
+        level_dir = photos_root / "Level"
+        if floor_safe:
+            targets.append(level_dir / floor_safe / safe_name)
+        targets.append(level_dir / safe_name)
+    bundle = _plan_data_bundle_dir()
+    if bundle is not None and floor_safe:
+        targets.append(bundle / "plan" / floor_safe / safe_name)
+    if floor_safe:
+        targets.append(PLAN_ROOT / floor_safe / safe_name)
+    targets.append(PLAN_ROOT / safe_name)
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for path in targets:
+        key = str(path).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(path)
+    return unique
+
+
+def _store_plan_pdf(floor_id: str, safe_name: str, raw: bytes) -> None:
+    with _write_lock:
+        for path in _plan_write_targets(floor_id, safe_name):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+
+
 def _list_plan_files(floor_id: str) -> list[str]:
     names: set[str] = set()
     floor_safe = Path(str(floor_id or "")).name
@@ -291,7 +366,7 @@ def _list_plan_files(floor_id: str) -> list[str]:
     names.update(_iter_pdf_names(level))
     if level is not None and floor_safe:
         names.update(_iter_pdf_names(level / floor_safe))
-    bundle = _active_bundle_dir()
+    bundle = _plan_data_bundle_dir()
     if bundle is not None:
         plan = bundle / "plan"
         if floor_safe:
@@ -446,6 +521,9 @@ def _activate_photos_root(photos_root: Path) -> dict[str, Any]:
 
     _register_project(photos_root)
     _set_active_photos_root(photos_root)
+    bundle = _matching_bundle_dir(photos_root)
+    if bundle is not None:
+        _apply_bundle_sidecar(bundle)
     index = rebuild_photos_index(photos_root, ROOT)
     return {
         "ok": True,
@@ -838,16 +916,7 @@ def upload_plan() -> Response | tuple[Response, int]:
         return jsonify(ok=False, error=f"invalid base64: {exc}"), 400
     if len(raw) > MAX_PLAN_BYTES:
         return jsonify(ok=False, error="PDF too large"), 400
-    floor_dir = PLAN_ROOT / floor_id
-    floor_dir.mkdir(parents=True, exist_ok=True)
-    target = floor_dir / safe_name
-    level_root = _photos_root()
-    level_dir = (level_root / "Level") if level_root is not None else None
-    with _write_lock:
-        target.write_bytes(raw)
-        if level_dir is not None:
-            level_dir.mkdir(parents=True, exist_ok=True)
-            (level_dir / safe_name).write_bytes(raw)
+    _store_plan_pdf(floor_id, safe_name, raw)
 
     floors_doc = _read_json(FLOORS, {"activeFloorId": "UG", "floors": []})
     floors = floors_doc.get("floors") if isinstance(floors_doc, dict) else []

@@ -1,3 +1,4 @@
+import base64
 import json
 import tempfile
 import unittest
@@ -104,6 +105,41 @@ class ServerApiTests(unittest.TestCase):
     def test_invalid_port_is_rejected(self):
         with self.assertRaises(server.SourceError):
             server._validate_public_url("https://example.com:invalid/photos.json")
+
+    def test_live_photos_root_does_not_serve_stale_bundle(self):
+        photos = Path(self.tempdir.name) / "live" / "100_BPS.OSZ" / "04_DOC" / "00_KOR" / "Fotos building"
+        photos.mkdir(parents=True)
+        source = Path(self.tempdir.name) / "photos-source.json"
+        source.write_text(json.dumps({"photosRoot": str(photos)}), encoding="utf-8")
+        with patch.object(server, "PHOTOS_SOURCE", source):
+            self.assertIsNone(server._active_bundle_dir())
+            self.assertEqual(server._job_id_from_photos_root(photos), "100_BPS.OSZ")
+
+    def test_upload_plan_is_stored_in_project_bundle(self):
+        data = Path(self.tempdir.name)
+        project = data / "projects" / "100_BPS.OSZ"
+        (project / "data").mkdir(parents=True)
+        (project / "data" / "photos.json").write_text("{}", encoding="utf-8")
+        (data / "active-project.json").write_text(
+            json.dumps({"id": "100_BPS.OSZ"}),
+            encoding="utf-8",
+        )
+        payload = {
+            "floorId": "UG",
+            "date": "2026-09-30",
+            "fileName": "fund.pdf",
+            "contentBase64": base64.b64encode(b"%PDF-1.4 replaced").decode("ascii"),
+        }
+        with patch.object(server, "PLAN_ROOT", data / "plan"), patch.object(
+            server, "FLOORS", data / "floors.json"
+        ), patch.object(server, "_photos_root", return_value=None):
+            response = self.client.post("/api/plan", json=payload)
+        self.assertEqual(response.status_code, 200)
+        stored = project / "plan" / "UG" / "fund.pdf"
+        self.assertTrue(stored.is_file())
+        self.assertEqual(stored.read_bytes(), b"%PDF-1.4 replaced")
+        local = data / "plan" / "UG" / "fund.pdf"
+        self.assertEqual(local.read_bytes(), b"%PDF-1.4 replaced")
 
     def test_activate_bundled_copies_seeds_and_floors(self):
         projects = Path(self.tempdir.name) / "projects"

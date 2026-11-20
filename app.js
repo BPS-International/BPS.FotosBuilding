@@ -1327,6 +1327,7 @@
   function fillProjectSelect(projects, activeRoot) {
     if (!els.projectSelect) return;
     const list = Array.isArray(projects) ? projects : [];
+    projectSelectSilent = true;
     els.projectSelect.innerHTML = '';
     for (const p of list) {
       const opt = document.createElement('option');
@@ -1337,6 +1338,7 @@
     }
     if (activeRoot) els.projectSelect.value = activeRoot;
     els.projectSelect.disabled = list.length === 0;
+    projectSelectSilent = false;
   }
 
   async function loadProjects() {
@@ -1350,12 +1352,17 @@
     if (els.btnAddProject) els.btnAddProject.disabled = disabled;
   }
 
+  let projectSelectSilent = false;
+  let projectLoadToken = 0;
+
   async function loadSwitchedProject(summary, photosRoot) {
+    const token = ++projectLoadToken;
     const bust = Date.now();
     const floorsDoc = await loadJson(
       WEB ? `/api/floors?t=${bust}` : `/data/floors.json?t=${bust}`,
       null
     );
+    if (token !== projectLoadToken) return;
     if (floorsDoc && Array.isArray(floorsDoc.floors)) {
       state.floors = floorsDoc.floors.map((f) => normalizeFloor(f));
       state.activeFloorId = floorsDoc.activeFloorId || state.floors[0]?.id || 'UG';
@@ -1364,13 +1371,19 @@
       WEB ? `/api/seeds?t=${bust}` : `/data/seeds.json?t=${bust}`,
       { seeds: [], byFloor: {} }
     );
+    if (token !== projectLoadToken) return;
     loadSeedsDoc(seedsDoc);
-    const index = await loadJson(`/data/photos.json?t=${bust}`, { photos: [], dates: [] });
+    const index = await loadJson(
+      WEB ? `/api/photos?t=${bust}` : `/data/photos.json?t=${bust}`,
+      { photos: [], dates: [] }
+    );
+    if (token !== projectLoadToken) return;
     state.selectedId = null;
     fillProjectSelect(summary.projects || [], summary.photosRoot || photosRoot);
     applyPhotosIndex(index, { keepDate: false });
     renderFloorTabs();
     await renderPlanSelect();
+    if (token !== projectLoadToken) return;
     await renderPlanForFloor({ bustCache: true, force: true });
     const label = summary.label || projectLabelFromPath(summary.photosRoot || photosRoot);
     const n = summary.count != null ? summary.count : state.photos.length;
@@ -2669,6 +2682,7 @@
   els.dateSelect.addEventListener('change', () => setActiveDate(els.dateSelect.value));
   if (els.projectSelect) {
     els.projectSelect.addEventListener('change', () => {
+      if (projectSelectSilent) return;
       const root = els.projectSelect.value;
       if (root) void selectProject(root);
     });
